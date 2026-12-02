@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FloorTrace · Camera and floor map</title>
+  <style>
+    :root { color-scheme: light; font-family: Inter, "Segoe UI", sans-serif; color: #21332f; background: #f5f6f1; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { width: min(100% - 36px, 1280px); margin: 0 auto; padding: 28px 0; }
+    header, footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    header { border-bottom: 1px solid #c8d2c9; padding-bottom: 15px; }
+    .brand { font-weight: 700; letter-spacing: -.05em; font-size: 21px; }
+    #status { font-size: 14px; }
+    #status::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 7px; background: #b38c3f; }
+    #status[data-live="true"]::before { background: #25805e; }
+    h1 { font-weight: 550; letter-spacing: -.055em; font-size: clamp(30px, 5vw, 47px); margin: 21px 0 18px; }
+    figure { margin: 0; }
+    #map { position: relative; width: 100%; aspect-ratio: 1; overflow: hidden;
+      background-color: #fcfdf9; border: 1px solid #8a9a8d;
+      background-image: linear-gradient(to right,#becbc1 1px,transparent 1px),linear-gradient(to bottom,#becbc1 1px,transparent 1px),
+        linear-gradient(to right,#e6eae3 1px,transparent 1px),linear-gradient(to bottom,#e6eae3 1px,transparent 1px);
+      background-size: 25% 25%,25% 25%,5% 5%,5% 5%; }
+    .corner { position: absolute; font: 12px ui-monospace, monospace; color: #526659; }
+    .a,.c { top: 7px; } .b,.d { bottom: 7px; } .a,.d { left: 8px; } .b,.c { right: 8px; }
+    .dot { position: absolute; width: 12px; height: 12px; border-radius: 50%; background: #c7332d;
+      transform: translate(-50%, -50%); box-shadow: 0 0 0 2px white; }
+    .tag { position: absolute; left: 13px; bottom: 7px; padding: 1px 3px; border-radius: 3px; color: #722622;
+      background: #fffaf4; font: bold 13px ui-monospace, monospace; }
+    .flip-x .tag { left: auto; right: 13px; } .flip-y .tag { bottom: auto; top: 7px; }
+    footer { padding-top: 14px; font-size: 14px; } footer span:last-child { color: #53635a; }
+    .views { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 3fr); gap: 22px; align-items: start; }
+    h2 { font-weight: 600; font-size: 18px; margin: 0 0 10px; }
+    .camera-panel { position: relative; display: grid; place-items: center; background: #202d2b; color: white; aspect-ratio: 4/3; }
+    #camera { display: block; width: 100%; height: 100%; object-fit: contain; }
+    #camera-message { position: absolute; font-size: 15px; }
+    figcaption { margin: 12px 0; color: #53635a; font-size: 14px; }
+    @media (max-width: 760px) { .views { grid-template-columns: minmax(0,1fr); gap: 16px; } }
+  </style>
+</head>
+<body>
+  <main>
+    <header><span class="brand">FloorTrace</span><span id="status" role="status">Connecting…</span></header>
+    <h1>Live tracking</h1>
+    <div class="views">
+    <figure aria-labelledby="camera-title">
+      <h2 id="camera-title">Camera feed</h2>
+      <div class="camera-panel">
+        <canvas id="camera" width="768" height="576" role="img" aria-label="Waiting for a camera frame"></canvas>
+        <span id="camera-message">Waiting for camera…</span>
+      </div>
+      <figcaption>The dashed outline marks the mapped pavement. Match a box number to a dot.</figcaption>
+    </figure>
+    <figure aria-labelledby="map-title">
+      <h2 id="map-title">Overhead map</h2>
+      <div id="map" role="img" aria-label="Waiting for camera">
+        <span class="corner a">A</span><span class="corner c">C</span>
+        <span class="corner d">D</span><span class="corner b">B</span>
+      </div>
+      <footer><span id="count">Waiting for positions</span><span>0–100 map units per axis</span></footer>
+    </figure>
+    </div>
+  </main>
+  <script>
+    const map = document.getElementById("map");
+    const status = document.getElementById("status");
+    const count = document.getElementById("count");
+    const dots = new Map();
+
+    function draw(tracks) {
+      const visible = new Set();
+      for (const {id, x, z} of tracks) {
+        visible.add(id);
+        let dot = dots.get(id);
+        if (!dot) {
+          dot = document.createElement("span");
+          dot.className = "dot";
+          const label = document.createElement("span");
+          label.className = "tag";
+          label.textContent = "#" + id;
+          dot.append(label);
+          map.append(dot);
+          dots.set(id, dot);
+        }
+        dot.style.left = x + "%";
+        dot.style.top = z + "%";
+        dot.classList.toggle("flip-x", x > 85);
+        dot.classList.toggle("flip-y", z < 7);
+      }
+      for (const [id, dot] of dots) {
+        if (!visible.has(id)) { dot.remove(); dots.delete(id); }
+      }
+    }
+
+    function show(text, live, tracks = []) {
+      status.textContent = text;
+      status.dataset.live = String(live);
+      count.textContent = live ? tracks.length + (tracks.length === 1 ? " person" : " people") + " on map" : "Waiting for positions";
+      map.setAttribute("aria-label", count.textContent);
+      draw(tracks);
+    }
+
+    const camera = document.getElementById("camera");
+    const cameraMessage = document.getElementById("camera-message");
+    const pen = camera.getContext("2d");
+    let activeSocket;
+
+    function clearCamera(message) {
+      pen.clearRect(0, 0, camera.width, camera.height);
+      cameraMessage.textContent = message;
+      cameraMessage.hidden = false;
+      camera.setAttribute("aria-label", message);
+    }
+
+    function drawCamera(image, data) {
+      if (camera.width !== image.naturalWidth || camera.height !== image.naturalHeight) {
+        camera.width = image.naturalWidth;
+        camera.height = image.naturalHeight;
+      }
+      pen.drawImage(image, 0, 0);
+      pen.lineWidth = 2;
+      pen.beginPath();
+      data.area.forEach(([x, y], i) => i ? pen.lineTo(x, y) : pen.moveTo(x, y));
+      pen.closePath();
+      pen.strokeStyle = "rgba(20, 40, 35, .45)";
+      pen.stroke();
+      pen.setLineDash([7, 5]);
+      pen.strokeStyle = "rgba(255, 255, 255, .9)";
+      pen.stroke();
+      pen.setLineDash([]);
+      pen.font = "bold 16px monospace";
+      for (const {id, xyxy: [left, top, right, bottom], foot} of data.boxes) {
+        pen.strokeStyle = "#fff9ec";
+        pen.lineWidth = 4;
+        pen.strokeRect(left, top, right-left, bottom-top);
+        pen.strokeStyle = "#ac2925";
+        pen.lineWidth = 2;
+        pen.strokeRect(left, top, right-left, bottom-top);
+        const label = "#" + id;
+        const width = pen.measureText(label).width + 10;
+        const x = Math.max(0, Math.min(left, camera.width - width));
+        const y = Math.max(0, Math.min(top - 21, camera.height - 21));
+        pen.fillStyle = "#992723";
+        pen.fillRect(x, y, width, 21);
+        pen.fillStyle = "#fff";
+        pen.fillText(label, x + 5, y + 16);
+        pen.beginPath();
+        pen.arc(foot[0], foot[1], 4, 0, Math.PI * 2);
+        pen.fillStyle = "#c7332d";
+        pen.fill();
+        pen.strokeStyle = "#fff";
+        pen.lineWidth = 1.5;
+        pen.stroke();
+      }
+      cameraMessage.hidden = true;
+      camera.setAttribute("aria-label", "Camera frame; mapped IDs " +
+                          (data.boxes.map(box => "#" + box.id).join(", ") || "none"));
+    }
+
+    function connect() {
+      const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+      const socket = new WebSocket(protocol + "//" + location.host + "/ws?camera=1");
+      activeSocket = socket;
+      let watchdog;
+      function armWatchdog() {
+        clearTimeout(watchdog);
+        watchdog = setTimeout(() => socket.close(), 6000);
+      }
+      socket.onopen = armWatchdog;
+      socket.onmessage = async event => {
+        armWatchdog();
+        try {
+          const state = JSON.parse(event.data);
+          if (state.status === "live" && state.camera) {
+            const image = new Image();
+            image.src = "data:image/jpeg;base64," + state.camera.jpeg;
+            await image.decode();
+            if (activeSocket !== socket || socket.readyState !== WebSocket.OPEN) return;
+            // Update the image, boxes and dots together after the frame has decoded.
+            drawCamera(image, state.camera);
+            show("Camera live", true, state.tracks);
+          } else {
+            const message = state.status === "processing_error" ? "Tracker retrying…" : "Waiting for camera…";
+            clearCamera(message);
+            show(message, false);
+          }
+          socket.send("ack");
+        } catch {
+          socket.close(4000, "Frame decode failed");
+        }
+      };
+      socket.onclose = () => {
+        clearTimeout(watchdog);
+        if (activeSocket !== socket) return;
+        clearCamera("Reconnecting…");
+        show("Reconnecting…", false);
+        setTimeout(connect, 1000);
+      };
+    }
+    connect();
+  </script>
+</body>
+</html>
